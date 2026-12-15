@@ -4,8 +4,10 @@
 // batteries, RAPL, network and disk devices), then sample() reads it all
 // asynchronously (no file read ever blocks the shell) and returns a plain
 // snapshot. Rates (CPU, network, disk, RAPL watts) are deltas between two
-// samples. sample({detail: true}) also reads what only the menu shows
-// (every hwmon sensor, CPU frequencies, load, uptime, Wi-Fi, free space).
+// samples. sample({cpuFreq: true}) also reads every core's clock speed,
+// sample({linkSpeed: true}) the network's link speed, and sample({detail:
+// true}) also reads what only the menu shows (every hwmon sensor, both of
+// those, uptime, Wi-Fi, free space).
 //
 // Devices that are runtime-suspended (a hybrid laptop's idle dGPU) are
 // never read: reading their sensors could wake them up.
@@ -16,6 +18,9 @@ import GLib from 'gi://GLib';
 Gio._promisify(Gio.File.prototype, 'load_contents_async');
 Gio._promisify(Gio.File.prototype, 'query_filesystem_info_async');
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
+Gio._promisify(Gio.DBusConnection.prototype, 'call');
+
+const NM = 'org.freedesktop.NetworkManager';
 
 const decoder = new TextDecoder();
 
@@ -102,11 +107,24 @@ export class Sensors {
     discover() {
         this.cpuCount = (readSync('/proc/stat') ?? '').split('\n')
             .filter(l => /^cpu\d+ /.test(l)).length;
-        this._freqFiles = listDir('/sys/devices/system/cpu')
+        const cpufreq = listDir('/sys/devices/system/cpu')
             .filter(n => /^cpu\d+$/.test(n))
-            .map(n => `/sys/devices/system/cpu/${n}/cpufreq/scaling_cur_freq`)
-            .filter(exists);
+            .map(n => `/sys/devices/system/cpu/${n}/cpufreq`);
+        this._freqFiles = cpufreq.map(dir => `${dir}/scaling_cur_freq`).filter(exists);
+        this.hasCpuFreq = this._freqFiles.length > 0;
+        // The fastest any core goes (boost included), in MHz: a full bar.
+        const maxFreqs = cpufreq.map(dir => Number(readSync(`${dir}/cpuinfo_max_freq`)))
+            .filter(f => f > 0);
+        this.cpuMaxMhz = maxFreqs.length ? Math.max(...maxFreqs) / 1000 : null;
         this.hasPressure = exists('/proc/pressure/memory');
+        // The fastest disk's interface, in bytes/s.
+        const diskRates = listDir('/sys/block').filter(n => DISK_RE.test(n))
+            .map(diskInterfaceRate).filter(r => r > 0);
+        this.diskMaxRate = diskRates.length ? Math.max(...diskRates) : null;
+        // Physical network interfaces (from /proc/net/dev at each sample),
+        // and NetworkManager's object of each Wi-Fi one.
+        this._netNames = [];
+        this._nmDevices = new Map();
         this._discoverHwmon();
         this._discoverGpus();
         this._discoverPower();
@@ -186,12 +204,18 @@ export class Sensors {
                     vramTotal: Number(readSync(`${dev}/mem_info_vram_total`) ?? 0),
                     temp: hwmonDir && exists(`${hwmonDir}/temp1_input`) ? `${hwmonDir}/temp1_input` : null,
                     power: power ?? null,
+                    clock: findGpuClock(dev, hwmonDir),
+                    // Its clock levels: the top one is read while it's
+                    // awake (reading them could wake it).
+                    levels: exists(`${dev}/pp_dpm_sclk`) ? `${dev}/pp_dpm_sclk` : null,
+                    maxMhz: null,
                     runtimeStatus: runtime,
                 });
             } else if (vendorId === '0x10de' && GLib.find_program_in_path('nvidia-smi')) {
                 this.gpus.push({
                     source: 'nvidia-smi',
                     name: 'NVIDIA GPU',
+                    maxMhz: null,
                     runtimeStatus: runtime,
                     vramTotal: 0,
                 });
@@ -201,6 +225,8 @@ export class Sensors {
         // over an integrated one).
         this.gpus.sort((a, b) => b.vramTotal - a.vramTotal);
         this.hasGpu = this.gpus.length > 0;
+        this.hasGpuFreq = this.hasGpu &&
+            (!!this.gpus[0].clock || this.gpus[0].source === 'nvidia-smi');
     }
 
     _discoverPower() {
@@ -236,22 +262,26 @@ export class Sensors {
     /**
      * @param {object} [params]
      * @param {boolean} [params.detail] - also read what only the menu shows
+     * @param {boolean} [params.cpuFreq] - also read the cores' clock speeds
+     * @param {boolean} [params.linkSpeed] - also read the network's link
+     *   speed (both always read with detail)
      * @returns {Promise<object|null>} a snapshot (null while one is read)
      */
-    async sample({detail = false} = {}) {
+    async sample({detail = false, cpuFreq = false, linkSpeed = false} = {}) {
         if (this._busy)
             return null;
         this._busy = true;
         try {
-            return await this._sample(detail);
+            return await this._sample(detail, cpuFreq || detail, linkSpeed || detail);
         } finally {
             this._busy = false;
         }
     }
 
-    async _sample(detail) {
+    async _sample(detail, withFreq, withLink) {
         const now = GLib.get_monotonic_time() / 1e6;
-        const [stat, meminfo, pressure, netdev, diskstats, battery, gpu, rapl, cpuTemp, extra] =
+        const [stat, meminfo, pressure, netdev, diskstats, battery, gpu, rapl, cpuTemp, loadavg,
+            freqs, link, extra] =
             await Promise.all([
                 readText('/proc/stat'),
                 readText('/proc/meminfo'),
@@ -262,6 +292,9 @@ export class Sensors {
                 this.hasGpu ? this._readGpu(this.gpus[0]) : null,
                 this._readRapl(),
                 this._cpuTemp ? readNumber(this._cpuTemp) : null,
+                readText('/proc/loadavg'),
+                withFreq && this.hasCpuFreq ? Promise.all(this._freqFiles.map(readNumber)) : null,
+                withLink ? this._readLinkMbps() : null,
                 detail ? this._readDetail() : null,
             ]);
 
@@ -316,6 +349,16 @@ export class Sensors {
             });
         }
 
+        // Load average, then "running/all" processes.
+        const load = (loadavg ?? '').trim().split(/\s+/);
+        const [running, total] = (load[3] ?? '0/0').split('/').map(Number);
+
+        // Clock speeds only when read (the last ones stay in the snapshot).
+        const mhz = (freqs ?? []).filter(f => f !== null).map(f => f / 1000);
+        const cpuFreq = freqs ? {
+            cpuFreq: mhz.length ? {avg: mhz.reduce((a, b) => a + b, 0) / mhz.length, max: Math.max(...mhz)} : null,
+        } : {};
+
         return {
             cpu,
             mem,
@@ -323,6 +366,11 @@ export class Sensors {
             disk,
             gpu,
             power: {battery, cpuWatts, gpuWatts: gpu?.watts ?? null},
+            load: load.length >= 3 ? load.slice(0, 3).map(Number) : null,
+            processes: Number.isFinite(total) ? {running, total} : null,
+            ...cpuFreq,
+            // Mbit/s, or null when unknown (only when read).
+            ...(withLink ? {linkMbps: link} : {}),
             ...extra,
         };
     }
@@ -331,15 +379,60 @@ export class Sensors {
         // Physical interfaces only (no lo, bridges, VPN tunnels, veths):
         // their traffic already goes through a physical one.
         let rx = 0, tx = 0;
+        const names = [];
         for (const line of (text ?? '').split('\n').slice(2)) {
             const m = /^\s*([^:]+):\s*(.*)$/.exec(line);
             if (!m || !exists(`/sys/class/net/${m[1]}/device`))
                 continue;
+            names.push(m[1]);
             const f = m[2].trim().split(/\s+/).map(Number);
             rx += f[0];
             tx += f[8];
         }
+        this._netNames = names;
         return {rx, tx};
+    }
+
+    /**
+     * The fastest link of the physical interfaces that are connected:
+     * wired from sysfs, Wi-Fi from NetworkManager (its bitrate now).
+     *
+     * @returns {Promise<number|null>} Mbit/s
+     */
+    async _readLinkMbps() {
+        const speeds = await Promise.all(this._netNames.map(name =>
+            (exists(`/sys/class/net/${name}/wireless`)
+                ? this._readWifiMbps(name)
+                // -1 or an error when it's down.
+                : readNumber(`/sys/class/net/${name}/speed`))));
+        const known = speeds.filter(v => v > 0);
+        return known.length ? Math.max(...known) : null;
+    }
+
+    async _readWifiMbps(iface) {
+        const now = GLib.get_monotonic_time() / 1e6;
+        let device = this._nmDevices.get(iface);
+        // NetworkManager isn't there (or doesn't have it): asked again
+        // in a minute.
+        if (device?.failed && now - device.failed < 60)
+            return null;
+        try {
+            const bus = Gio.DBus.system;
+            if (!device?.path) {
+                const [path] = (await bus.call(NM, '/org/freedesktop/NetworkManager', NM,
+                    'GetDeviceByIpIface', new GLib.Variant('(s)', [iface]),
+                    new GLib.VariantType('(o)'), Gio.DBusCallFlags.NONE, 1000, null)).deepUnpack();
+                device = {path};
+                this._nmDevices.set(iface, device);
+            }
+            const [kbits] = (await bus.call(NM, device.path, 'org.freedesktop.DBus.Properties',
+                'Get', new GLib.Variant('(ss)', [`${NM}.Device.Wireless`, 'Bitrate']),
+                new GLib.VariantType('(v)'), Gio.DBusCallFlags.NONE, 1000, null)).recursiveUnpack();
+            return kbits > 0 ? kbits / 1000 : null;
+        } catch {
+            this._nmDevices.set(iface, {failed: now});
+            return null;
+        }
     }
 
     async _readBattery() {
@@ -392,14 +485,19 @@ export class Sensors {
 
     async _readGpu(gpu) {
         if (gpu.runtimeStatus && (await readText(gpu.runtimeStatus))?.trim() === 'suspended')
-            return {name: gpu.name, busy: 0, suspended: true, vramUsed: null, vramTotal: gpu.vramTotal || null, temp: null, watts: null};
+            return {name: gpu.name, busy: 0, suspended: true, vramUsed: null, vramTotal: gpu.vramTotal || null, temp: null, watts: null, mhz: null, maxMhz: gpu.maxMhz};
         if (gpu.source === 'nvidia-smi')
             return this._readNvidia(gpu);
-        const [busy, vramUsed, temp, power] = await Promise.all([
+        if (gpu.levels) {
+            gpu.maxMhz = topLevel(await readText(gpu.levels));
+            gpu.levels = null;
+        }
+        const [busy, vramUsed, temp, power, mhz] = await Promise.all([
             readNumber(gpu.busy),
             gpu.vramUsed ? readNumber(gpu.vramUsed) : null,
             gpu.temp ? readNumber(gpu.temp) : null,
             gpu.power ? readNumber(gpu.power) : null,
+            readGpuClock(gpu.clock),
         ]);
         return {
             name: gpu.name,
@@ -408,6 +506,8 @@ export class Sensors {
             vramTotal: gpu.vramTotal || null,
             temp: temp !== null ? temp / 1000 : null,
             watts: power !== null ? power / 1e6 : null,
+            mhz,
+            maxMhz: gpuMaxMhz(gpu, mhz),
             suspended: false,
         };
     }
@@ -415,7 +515,7 @@ export class Sensors {
     async _readNvidia(gpu) {
         try {
             const proc = Gio.Subprocess.new(['nvidia-smi',
-                '--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw',
+                '--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.gr,clocks.max.gr',
                 '--format=csv,noheader,nounits'],
             Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
             const [out] = await proc.communicate_utf8_async(null, null);
@@ -428,6 +528,8 @@ export class Sensors {
                 vramTotal: num(f[2]) !== null ? f[2] * 1024 * 1024 : null,
                 temp: num(f[3]),
                 watts: num(f[4]),
+                mhz: num(f[5]),
+                maxMhz: gpuMaxMhz(gpu, num(f[6]) ?? num(f[5])),
                 suspended: false,
             };
         } catch {
@@ -447,10 +549,8 @@ export class Sensors {
         const awake = await Promise.all(this.chips.map(async chip =>
             !chip.runtimeStatus || (await readText(chip.runtimeStatus))?.trim() !== 'suspended'));
         const chips = this.chips.filter((_c, i) => awake[i]);
-        const [readings, freqs, loadavg, uptime, wireless, fs] = await Promise.all([
+        const [readings, uptime, wireless, fs] = await Promise.all([
             Promise.all(chips.map(chip => Promise.all(chip.sensors.map(s => readNumber(s.path))))),
-            Promise.all(this._freqFiles.map(readNumber)),
-            readText('/proc/loadavg'),
             readText('/proc/uptime'),
             readText('/proc/net/wireless'),
             Gio.File.new_for_path('/').query_filesystem_info_async(
@@ -471,10 +571,6 @@ export class Sensors {
             });
         });
 
-        const mhz = freqs.filter(f => f !== null).map(f => f / 1000);
-        const load = (loadavg ?? '').trim().split(/\s+/);
-        const [running, total] = (load[3] ?? '0/0').split('/').map(Number);
-
         let wifi = null;
         for (const line of (wireless ?? '').split('\n').slice(2)) {
             const m = /^\s*([^:]+):\s*\S+\s+([\d.]+)/.exec(line);
@@ -484,9 +580,6 @@ export class Sensors {
 
         return {
             sensors,
-            cpuFreq: mhz.length ? {avg: mhz.reduce((a, b) => a + b, 0) / mhz.length, max: Math.max(...mhz)} : null,
-            load: load.length >= 3 ? load.slice(0, 3).map(Number) : null,
-            processes: Number.isFinite(total) ? {running, total} : null,
             uptime: uptime ? Number(uptime.split(' ')[0]) : null,
             wifi,
             rootFs: fs ? {
@@ -495,6 +588,90 @@ export class Sensors {
             } : null,
         };
     }
+}
+
+/**
+ * Where a GPU reports its shader clock: amdgpu's hwmon "sclk" (in Hz), else
+ * the active level of pp_dpm_sclk ("1: 1629Mhz *").
+ *
+ * @param {string} dev - the card's device directory
+ * @param {string|null} hwmonDir - its hwmon directory
+ * @returns {{path: string, type: string}|null}
+ */
+function findGpuClock(dev, hwmonDir) {
+    if (hwmonDir) {
+        for (const file of listDir(hwmonDir)) {
+            const m = /^freq(\d+)_label$/.exec(file);
+            if (m && readSync(`${hwmonDir}/${file}`) === 'sclk' &&
+                exists(`${hwmonDir}/freq${m[1]}_input`))
+                return {path: `${hwmonDir}/freq${m[1]}_input`, type: 'hz'};
+        }
+    }
+    return exists(`${dev}/pp_dpm_sclk`) ? {path: `${dev}/pp_dpm_sclk`, type: 'dpm'} : null;
+}
+
+/**
+ * @param {{path: string, type: string}|null} clock - from findGpuClock()
+ * @returns {Promise<number|null>} the clock in MHz
+ */
+async function readGpuClock(clock) {
+    if (!clock)
+        return null;
+    if (clock.type === 'hz') {
+        const hz = await readNumber(clock.path);
+        return hz !== null ? hz / 1e6 : null;
+    }
+    const m = /(\d+)\s*Mhz\s*\*/i.exec(await readText(clock.path) ?? '');
+    return m ? Number(m[1]) : null;
+}
+
+/**
+ * How fast a disk's interface goes: NVMe from its PCIe link (8 GT/s and up
+ * encode 128 bits in 130, slower ones 8 in 10), SATA from its ATA link
+ * ("6.0 Gbps", 8 bits in 10).
+ *
+ * @param {string} name - 'nvme0n1', 'sda'
+ * @returns {number|null} bytes/s
+ */
+function diskInterfaceRate(name) {
+    if (name.startsWith('nvme')) {
+        const pci = `/sys/block/${name}/device/device`;
+        const gts = parseFloat(readSync(`${pci}/current_link_speed`) ?? '');
+        const width = Number(readSync(`${pci}/current_link_width`));
+        if (!(gts > 0 && width > 0))
+            return null;
+        return gts * 1e9 * width * (gts >= 8 ? 128 / 130 : 8 / 10) / 8;
+    }
+    let target = null;
+    try {
+        target = GLib.file_read_link(`/sys/block/${name}`);
+    } catch {
+        return null;
+    }
+    const ata = /\/ata(\d+)\//.exec(target);
+    const gbps = ata ? parseFloat(readSync(`/sys/class/ata_link/link${ata[1]}/sata_spd`) ?? '') : NaN;
+    return gbps > 0 ? gbps * 1e9 * 8 / 10 / 8 : null;
+}
+
+/**
+ * @param {string|null} text - pp_dpm_sclk ("0: 500Mhz\n1: 2120Mhz *")
+ * @returns {number|null} its fastest level, in MHz
+ */
+function topLevel(text) {
+    const levels = [...(text ?? '').matchAll(/(\d+)\s*Mhz/gi)].map(m => Number(m[1]));
+    return levels.length ? Math.max(...levels) : null;
+}
+
+/**
+ * A GPU's fastest clock: what it reports, else the fastest seen so far.
+ *
+ * @param {object} gpu - from _discoverGpus() (keeps it)
+ * @param {number|null} mhz - a clock it reports now
+ * @returns {number|null}
+ */
+function gpuMaxMhz(gpu, mhz) {
+    gpu.maxMhz = Math.max(gpu.maxMhz ?? 0, mhz ?? 0) || null;
+    return gpu.maxMhz;
 }
 
 function parseStat(text) {

@@ -27,47 +27,43 @@ import {
 } from './meters.js';
 import {Sensors} from './sensors.js';
 
-// What the top bar can show, in order.
-const BLOCKS = ['cpu', 'cpuTemp', 'gpu', 'gpuTemp', 'memory', 'power', 'network', 'disk'];
-const BLOCK_NAMES = {
-    cpu: 'CPU',
-    cpuTemp: 'CPU Temperature',
-    gpu: 'GPU',
-    gpuTemp: 'GPU Temperature',
-    memory: 'Memory',
-    network: 'Network',
-    disk: 'Disk Activity',
-    power: 'Power',
+// What the top bar can show, in order, and the styles each comes in (the
+// first one by default unless said otherwise; all but Power and Network
+// are off until chosen with "off").
+const METRICS = [
+    {key: 'cpu', name: 'CPU', styles: ['bar', 'cores', 'value', 'gauge']},
+    {key: 'cpuFreq', name: 'CPU Frequency', styles: ['bar', 'value', 'gauge'], style: 'value', off: true},
+    {key: 'cpuTemp', name: 'CPU Temperature', styles: ['bar', 'value', 'gauge'], style: 'value'},
+    {key: 'load', name: 'System Load', styles: ['bar', 'value', 'gauge'], style: 'value', off: true},
+    {key: 'gpu', name: 'GPU', styles: ['bar', 'value', 'gauge']},
+    {key: 'gpuFreq', name: 'GPU Frequency', styles: ['bar', 'value', 'gauge'], style: 'value', off: true},
+    {key: 'gpuTemp', name: 'GPU Temperature', styles: ['bar', 'value', 'gauge'], style: 'value'},
+    {key: 'memory', name: 'Memory', styles: ['bar', 'value', 'gauge']},
+    {key: 'power', name: 'Power', styles: ['on']},
+    {key: 'network', name: 'Network', styles: ['bar', 'value', 'gauge'], style: 'value'},
+    {key: 'disk', name: 'Disk Activity', styles: ['bar', 'value', 'gauge'], style: 'value', off: true},
+];
+const METRIC = Object.fromEntries(METRICS.map(m => [m.key, m]));
+
+// Readings that sit together in the top bar (usage, clock speed,
+// temperature): only the first one shown says "CPU" or "GPU".
+const GROUP_OF = {cpuFreq: 'cpu', cpuTemp: 'cpu', gpuFreq: 'gpu', gpuTemp: 'gpu'};
+
+const CHOICE_LABELS = {
+    off: 'Off',
+    on: 'On',
+    bar: 'Bar',
+    cores: 'Cores',
+    value: 'Value',
+    gauge: 'Gauge',
 };
 
-// How CPU, GPU and memory show.
-const STYLES = [
-    {value: 'bar', label: 'Bars'},
-    {value: 'value', label: 'Value'},
-    {value: 'precise', label: 'Precise Value'},
-    {value: 'gauge', label: 'Gauge'},
-];
-
-const CPU_MODES = [
-    {value: 'overall', label: 'Overall'},
-    {value: 'cores', label: 'Per Core'},
-];
-
 const DEFAULTS = {
-    show: {
-        cpu: true,
-        cpuTemp: true,
-        gpu: true,
-        gpuTemp: true,
-        memory: true,
-        network: true,
-        disk: false,
-        power: true,
-    },
-    style: 'bar',
-    // Per core: a bar each; as a value, 100% is one core.
-    cpuMode: 'overall',
+    show: Object.fromEntries(METRICS.map(m => [m.key, !m.off])),
+    style: Object.fromEntries(METRICS.map(m => [m.key, m.style ?? m.styles[0]])),
     colors: true,
+    // Usage as a value with one decimal ("7.0%").
+    precise: false,
     swapBar: true,
     pressureDot: true,
     netUnits: 'bits', // 'bytes'
@@ -76,6 +72,65 @@ const DEFAULTS = {
 };
 
 const INTERVALS = [1, 2, 5];
+
+// Temperatures fill a bar or gauge up to 100 °C.
+const TEMP_FULL = 100;
+
+// Rates fill a bar or gauge up to the link's speed (the fastest disk's
+// interface), else these, in bytes/s: 1 Gbit/s, 600 MB/s (SATA).
+const NET_FULL = 125e6;
+const RATE_LABEL_SIZE = 0.78;
+const DISK_FULL = 600e6;
+
+/**
+ * Where a rate sits on a speed test's dial: in a straight line up to `low`,
+ * then the same distance for each tenfold, up to `full`.
+ *
+ * @param {number} rate
+ * @param {number} low - 1 Mbit/s, 1 MB/s
+ * @param {number} full
+ * @returns {number} 0..1
+ */
+function rateFraction(rate, low, full) {
+    if (!(rate > 0))
+        return 0;
+    const decades = Math.max(1, Math.log10(full / low));
+    const at = rate <= low ? 0.5 * rate / low : 0.5 + Math.log10(rate / low);
+    return Math.min(1, at / (decades + 0.5));
+}
+
+/**
+ * The saved settings, with what's missing from the defaults. Up to 1.2,
+ * one style was shared by CPU, GPU and memory ('precise' was a style) and
+ * "Per Core" was a CPU setting.
+ *
+ * @param {object} saved
+ * @returns {object}
+ */
+function loadSettings(saved) {
+    const settings = {
+        ...DEFAULTS,
+        ...saved,
+        show: {...DEFAULTS.show, ...saved.show},
+        style: {...DEFAULTS.style},
+    };
+    if (typeof saved.style === 'object')
+        Object.assign(settings.style, saved.style);
+    else if (typeof saved.style === 'string') {
+        for (const key of ['cpu', 'gpu', 'memory'])
+            settings.style[key] = saved.style === 'precise' ? 'value' : saved.style;
+        settings.precise = saved.style === 'precise';
+        if (saved.cpuMode === 'cores' && saved.style !== 'value' && saved.style !== 'precise')
+            settings.style.cpu = 'cores';
+    }
+    delete settings.cpuMode;
+    // A style this version doesn't have: the default.
+    for (const m of METRICS) {
+        if (!m.styles.includes(settings.style[m.key]))
+            settings.style[m.key] = DEFAULTS.style[m.key];
+    }
+    return settings;
+}
 
 // Memory pressure (PSI, % of the last 10 s some/all tasks waited for
 // memory) → the dot's color.
@@ -108,8 +163,7 @@ export default class VitalsExtension {
     enable(ctx) {
         this._ctx = ctx;
         ctx.loadStylesheet('stylesheet.css');
-        const saved = ctx.store.get('settings', {});
-        this._settings = {...DEFAULTS, ...saved, show: {...DEFAULTS.show, ...saved.show}};
+        this._settings = loadSettings(ctx.store.get('settings', {}));
         this._sensors = new Sensors();
         this._snapshot = null;
         this._bars = new Set();
@@ -159,7 +213,11 @@ export default class VitalsExtension {
         if (!sensors)
             return;
         const detail = !!this._summary?.mapped || !this._snapshot?.sensors;
-        const snapshot = await sensors.sample({detail});
+        const {show, style} = this._settings;
+        const cpuFreq = show.cpuFreq && this._available('cpuFreq');
+        // The link's speed is how full network bars and gauges are.
+        const linkSpeed = show.network && style.network !== 'value';
+        const snapshot = await sensors.sample({detail, cpuFreq, linkSpeed});
         if (!snapshot || sensors !== this._sensors)
             return;
         // Keep the menu-only values between detailed samples.
@@ -193,6 +251,10 @@ export default class VitalsExtension {
             return sensors.hasGpu;
         case 'cpuTemp':
             return sensors.hasTemperature;
+        case 'cpuFreq':
+            return sensors.hasCpuFreq;
+        case 'gpuFreq':
+            return sensors.hasGpuFreq;
         case 'gpuTemp':
             return sensors.hasGpu &&
                 (!!sensors.gpus[0].temp || sensors.gpus[0].source === 'nvidia-smi');
@@ -216,23 +278,27 @@ export default class VitalsExtension {
 
     _fillBar(bar) {
         bar.destroy_all_children();
-        const settings = this._settings;
-        const shown = BLOCKS.filter(key => settings.show[key] && this._available(key));
-        const asValues = ['value', 'precise'].includes(settings.style);
-        // A temperature shown with its usage goes with it: as values it
-        // joins it ("CPU" over "7% 40°"); otherwise it sits close after it.
-        const paired = shown.filter(key => key.endsWith('Temp') && shown.includes(key.slice(0, -4)));
-        // As gauges, swap is a gauge of its own, close after RAM.
+        const {show, style, swapBar} = this._settings;
+        const shown = this._metrics().map(m => m.key).filter(key => show[key]);
+        const groupOf = key => GROUP_OF[key] ?? key;
+        // As a gauge, RAM has a swap gauge of its own close after it.
         this._barSwap = this._hasSwap();
-        const swapGauge = settings.style === 'gauge' && settings.swapBar && this._barSwap;
         for (const key of shown) {
-            if (paired.includes(key))
+            // A group's readings sit close together: usage, clock speed,
+            // temperature (whichever are shown); the first says "CPU".
+            const members = shown.filter(k => groupOf(k) === groupOf(key));
+            if (members[0] !== key)
                 continue;
-            const block = this._makeBlock(key, {withTemp: asValues && paired.includes(`${key}Temp`)});
-            const partner = !asValues && paired.includes(`${key}Temp`) ? this._makeBlock(`${key}Temp`)
-                : key === 'memory' && swapGauge ? this._swapBlock()
-                    : null;
-            bar.add_child(partner ? this._pair(block, partner) : block);
+            // A temperature as a value right after a usage as a value
+            // joins it ("CPU" over "7% 40°").
+            const joined = members.length === 2 && members[1] === `${key}Temp` &&
+                style[key] === 'value' && style[members[1]] === 'value';
+            const block = this._makeBlock(key, {withTemp: joined});
+            const partners = (joined ? [] : members.slice(1))
+                .map(k => this._makeBlock(k, {prefix: false}));
+            if (key === 'memory' && style.memory === 'gauge' && swapBar && this._barSwap)
+                partners.push(this._swapBlock());
+            bar.add_child(partners.length ? this._pair(block, ...partners) : block);
         }
         // Nothing chosen: a sign, so the control can still be found.
         if (bar.get_n_children() === 0)
@@ -261,46 +327,91 @@ export default class VitalsExtension {
     }
 
     /**
-     * A usage meter (CPU, GPU, memory) in the chosen style.
+     * A usage meter (CPU, GPU, memory) in its style.
      *
+     * @param {string} key - its metric ('cpu')
      * @param {object} params
      * @param {string} params.label - 'CPU'
-     * @param {Function} params.fraction - () → 0..1 (fills, gauges, colors)
-     * @param {Function} [params.percent] - () → the value shown (100 per
-     *   core can go past 100), fraction × 100 by default
-     * @param {Function} [params.maxPercent] - () → the largest value
-     * @param {Function} params.bars - () → {bars, gap} of the bars style
+     * @param {Function} params.fraction - () → 0..1
+     * @param {Function} [params.bars] - () → {bars, gap} of the bar
+     *   styles, one bar of fraction() by default
      * @param {Function} [params.temp] - () → °C or null, shown after the
-     *   value (value styles only)
+     *   value (value style only)
      * @param {Function} [params.dot] - () → a color or null
-     * @param {string} [params.style] - a style other than the chosen one
      * @returns {Clutter.Actor}
      */
-    _usageBlock({label, fraction, percent, maxPercent, bars, temp, dot, style}) {
+    _usageBlock(key, {label, fraction, bars, temp, dot}) {
         const settings = this._settings;
         const common = () => ({
             label,
             dot: dot?.() ?? null,
             colors: settings.colors,
         });
-        switch (style ?? settings.style) {
-        case 'value':
-        case 'precise': {
-            const digits = settings.style === 'precise' ? 1 : 0;
-            const text = p => `${p.toFixed(digits)}%`;
+        switch (settings.style[key]) {
+        case 'value': {
+            const text = p => `${p.toFixed(settings.precise ? 1 : 0)}%`;
             return new ValueBlock(() => ({
                 ...common(),
                 ...(temp ? {temp: this._tempText(temp()), tempTemplate: this._tempTemplate()} : {}),
                 caption: label,
-                value: text(percent?.() ?? fraction() * 100),
-                template: text(maxPercent?.() ?? 100).replace(/\d/g, '8'),
+                value: text(fraction() * 100),
+                template: text(100).replace(/\d/g, '8'),
                 color: settings.colors ? alertColor(fraction()) : null,
             }));
         }
         case 'gauge':
             return new GaugeBlock(() => ({...common(), value: fraction()}));
         default:
-            return new MeterBlock(() => ({...common(), ...bars()}));
+            return new MeterBlock(() => ({
+                ...common(),
+                ...(bars?.() ?? {bars: [{value: fraction()}]}),
+            }));
+        }
+    }
+
+    /**
+     * A reading (temperature, clock speed, load) in its style: "CPU°C"
+     * over "40°", a bar or a gauge.
+     *
+     * @param {string} key - its metric ('cpuTemp')
+     * @param {object} params
+     * @param {Function} params.letters - () → the bar's label ('°C')
+     * @param {Function} params.caption - () → the value's and gauge's
+     *   label ('CPU°C')
+     * @param {Function} params.text - () → the value ('40°')
+     * @param {Function} params.template - () → the widest value
+     * @param {Function} params.fraction - () → 0..1, how full
+     * @param {boolean} [params.levels] - fills turn yellow and red when
+     *   high (not for clock speeds: fast isn't bad)
+     * @param {boolean} [params.colorText] - so does the value
+     * @returns {Clutter.Actor}
+     */
+    _readingBlock(key, {letters, caption, text, template, fraction, levels = true, colorText = false}) {
+        const settings = this._settings;
+        const fill = levels ? null : Colors.blue;
+        switch (settings.style[key]) {
+        case 'bar':
+            return new MeterBlock(() => ({
+                label: letters(),
+                bars: [{value: fraction(), color: fill}],
+                dot: null,
+                colors: settings.colors,
+            }));
+        case 'gauge':
+            return new GaugeBlock(() => ({
+                label: caption(),
+                value: fraction(),
+                color: fill,
+                dot: null,
+                colors: settings.colors,
+            }));
+        default:
+            return new StackBlock(() => ({
+                caption: caption(),
+                value: text(),
+                template: template(),
+                color: settings.colors && colorText ? alertColor(fraction()) : null,
+            }));
         }
     }
 
@@ -312,16 +423,42 @@ export default class VitalsExtension {
         return this._settings.tempUnit === 'f' ? '188°' : '88°';
     }
 
-    // "CPU°C" over "40°".
-    _tempBlock(label, celsius) {
-        return new StackBlock(() => ({
-            caption: `${label}°${this._settings.tempUnit === 'f' ? 'F' : 'C'}`,
-            value: this._tempText(celsius()),
-            template: this._tempTemplate(),
-        }));
+    // "CPU GHz" ("GHz" after its usage) over "3.7", or how close to the
+    // fastest it goes.
+    _freqBlock(key, label, mhz, maxMhz) {
+        return this._readingBlock(key, {
+            letters: () => 'GHZ',
+            caption: () => (label ? `${label} GHz` : 'GHz'),
+            text: () => Format.ghzShort(mhz()),
+            template: () => '8.8',
+            fraction: () => (maxMhz() ? (mhz() ?? 0) / maxMhz() : 0),
+            levels: false,
+        });
     }
 
-    _makeBlock(key, {withTemp = false} = {}) {
+    // "CPU°C" ("°C" after its usage or clock speed) over "40°", or how
+    // close to 100 °C.
+    _tempBlock(key, label, celsius) {
+        const unit = () => (this._settings.tempUnit === 'f' ? 'F' : 'C');
+        return this._readingBlock(key, {
+            letters: () => `°${unit()}`,
+            caption: () => `${label ?? ''}°${unit()}`,
+            text: () => this._tempText(celsius()),
+            template: () => this._tempTemplate(),
+            fraction: () => (celsius() ?? 0) / TEMP_FULL,
+        });
+    }
+
+    /**
+     * @param {string} key - a metric
+     * @param {object} [params]
+     * @param {boolean} [params.withTemp] - its temperature joins it
+     * @param {boolean} [params.prefix] - says "CPU" or "GPU" (false after
+     *   another reading of its group)
+     * @returns {Clutter.Actor}
+     */
+    _makeBlock(key, {withTemp = false, prefix = true} = {}) {
+        const device = prefix ? GROUP_OF[key]?.toUpperCase() ?? null : null;
         const snap = () => this._snapshot;
         const cpuTemp = () => snap()?.cpu.temp ?? null;
         const gpuTemp = () => snap()?.gpu?.temp ?? null;
@@ -329,46 +466,55 @@ export default class VitalsExtension {
         const units = () => settings.netUnits;
         switch (key) {
         case 'cpu': {
-            const cores = () => snap()?.cpu.cores ?? [];
-            const perCore = () => settings.cpuMode === 'cores' && cores().length > 1;
-            return this._usageBlock({
+            const total = () => snap()?.cpu.total ?? 0;
+            return this._usageBlock('cpu', {
                 label: 'CPU',
-                fraction: () => snap()?.cpu.total ?? 0,
-                // Per core, 100% is one core.
-                percent: () => (perCore()
-                    ? cores().reduce((a, b) => a + b, 0)
-                    : snap()?.cpu.total ?? 0) * 100,
-                maxPercent: () => (perCore() ? cores().length : 1) * 100,
+                fraction: total,
                 bars: () => {
-                    if (!perCore())
-                        return {bars: [{value: snap()?.cpu.total ?? 0}]};
-                    const many = cores().length > 8;
+                    const cores = snap()?.cpu.cores ?? [];
+                    if (settings.style.cpu !== 'cores' || cores.length < 2)
+                        return {bars: [{value: total()}]};
+                    const many = cores.length > 8;
                     return {
                         gap: many ? 1.5 : 2,
-                        bars: cores().map(value => ({value, slim: true, width: many ? 3 : 4})),
+                        bars: cores.map(value => ({value, slim: true, width: many ? 3 : 4})),
                     };
                 },
                 temp: withTemp ? cpuTemp : null,
-                // One gauge can't show every core: per core, gauges are bars.
-                style: settings.style === 'gauge' && settings.cpuMode === 'cores' &&
-                    this._sensors.cpuCount > 1 ? 'bar' : undefined,
             });
         }
         case 'gpu':
-            return this._usageBlock({
+            return this._usageBlock('gpu', {
                 label: 'GPU',
                 fraction: () => snap()?.gpu?.busy ?? 0,
-                bars: () => ({bars: [{value: snap()?.gpu?.busy ?? 0}]}),
                 temp: withTemp ? gpuTemp : null,
             });
         case 'cpuTemp':
-            return this._tempBlock('CPU', cpuTemp);
+            return this._tempBlock(key, device, cpuTemp);
         case 'gpuTemp':
-            return this._tempBlock('GPU', gpuTemp);
+            return this._tempBlock(key, device, gpuTemp);
+        case 'cpuFreq':
+            return this._freqBlock(key, device, () => snap()?.cpuFreq?.avg ?? null,
+                () => this._sensors.cpuMaxMhz);
+        case 'gpuFreq':
+            return this._freqBlock(key, device, () => snap()?.gpu?.mhz ?? null,
+                () => snap()?.gpu?.maxMhz ?? null);
+        case 'load': {
+            // The 1-minute load average; full when every core is busy.
+            const load = () => snap()?.load?.[0] ?? null;
+            return this._readingBlock(key, {
+                letters: () => 'LOAD',
+                caption: () => 'LOAD',
+                text: () => Format.load(load()),
+                template: () => Format.load(load()).replace(/\d/g, '8'),
+                fraction: () => (load() ?? 0) / Math.max(1, this._sensors.cpuCount),
+                colorText: true,
+            });
+        }
         case 'memory': {
             const mem = () => snap()?.mem;
             const used = () => (mem()?.total ? mem().used / mem().total : 0);
-            return this._usageBlock({
+            return this._usageBlock('memory', {
                 label: 'RAM',
                 fraction: used,
                 bars: () => {
@@ -381,38 +527,66 @@ export default class VitalsExtension {
                     ? pressureColor(mem()?.pressure) ?? Colors.green : null),
             });
         }
-        case 'network':
-            return new RateBlock(() => {
-                const net = snap()?.net;
-                return {
-                    lines: [
-                        {prefix: '↑', text: Format.rateShort(net?.up ?? 0, units())},
-                        {prefix: '↓', text: Format.rateShort(net?.down ?? 0, units())},
-                    ],
-                    template: units() === 'bits' ? '888Mb' : '888MB',
-                    prefixGap: 1,
-                };
-            });
-        case 'disk':
-            return new RateBlock(() => {
-                const disk = snap()?.disk;
-                return {
-                    lines: [
-                        {prefix: 'R', text: Format.rateShort(disk?.read ?? 0, 'bytes')},
-                        {prefix: 'W', text: Format.rateShort(disk?.write ?? 0, 'bytes')},
-                    ],
-                    template: '888MB',
-                    prefixGap: 3,
-                };
-            });
+        case 'network': {
+            const net = () => snap()?.net;
+            const full = () => (snap()?.linkMbps ? snap().linkMbps * 125e3 : NET_FULL);
+            return this._ratesBlock(key, [
+                {prefix: '↑', rate: () => net()?.up ?? 0},
+                {prefix: '↓', rate: () => net()?.down ?? 0},
+            ], {units, low: 125e3, full, prefixGap: 1});
+        }
+        case 'disk': {
+            const disk = () => snap()?.disk;
+            return this._ratesBlock(key, [
+                {prefix: 'R', rate: () => disk()?.read ?? 0},
+                {prefix: 'W', rate: () => disk()?.write ?? 0},
+            ], {units: () => 'bytes', low: 1e6, full: () => this._sensors.diskMaxRate ?? DISK_FULL, prefixGap: 3});
+        }
         case 'power':
             return new StackBlock(() => this._powerModel());
         }
         return new EmptyBlock();
     }
 
-    // The power drawn: the battery's rate when it has one, else the CPU
-    // package (RAPL) plus the GPU.
+    /**
+     * Two rates (up and down, read and write) in their style: "↑66Kb"
+     * over "↓754Kb", or a bar or gauge each, filled like a speed test's
+     * dial (rateFraction()).
+     *
+     * @param {string} key - its metric ('network')
+     * @param {{prefix: string, rate: Function}[]} lines - rate: () → bytes/s
+     * @param {object} params
+     * @param {Function} params.units - () → 'bits' or 'bytes'
+     * @param {number} params.low - where the dial turns tenfold, bytes/s
+     * @param {Function} params.full - () → a full dial, bytes/s
+     * @param {number} params.prefixGap
+     * @returns {Clutter.Actor}
+     */
+    _ratesBlock(key, lines, {units, low, full, prefixGap}) {
+        const settings = this._settings;
+        const style = settings.style[key];
+        if (style === 'bar' || style === 'gauge') {
+            // Fast isn't bad: blue, not yellow or red.
+            const model = line => ({
+                label: line.prefix,
+                // As big as the value style's (RateBlock's) prefixes.
+                labelSize: RATE_LABEL_SIZE,
+                dot: null,
+                colors: settings.colors,
+                ...(style === 'bar'
+                    ? {bars: [{value: rateFraction(line.rate(), low, full()), color: Colors.blue}]}
+                    : {value: rateFraction(line.rate(), low, full()), color: Colors.blue}),
+            });
+            const Block = style === 'bar' ? MeterBlock : GaugeBlock;
+            return this._pair(...lines.map(line => new Block(() => model(line))));
+        }
+        return new RateBlock(() => ({
+            lines: lines.map(line => ({prefix: line.prefix, text: Format.rateShort(line.rate(), units())})),
+            template: units() === 'bits' ? '888Mb' : '888MB',
+            prefixGap,
+        }));
+    }
+
     // The swap gauge (gauge style; the bars style has a slim bar instead).
     _swapBlock() {
         return new GaugeBlock(() => {
@@ -426,6 +600,8 @@ export default class VitalsExtension {
         });
     }
 
+    // The power drawn: the battery's rate when it has one, else the CPU
+    // package (RAPL) plus the GPU.
     _powerModel() {
         const power = this._snapshot?.power;
         const battery = power?.battery;
@@ -441,11 +617,34 @@ export default class VitalsExtension {
 
     // --- Settings ---
 
-    _set(key, value) {
-        if (key.startsWith('show.'))
-            this._settings.show = {...this._settings.show, [key.slice(5)]: value};
-        else
-            this._settings[key] = value;
+    /**
+     * Shows a metric in a style, or hides it ('off'; its style stays).
+     *
+     * @param {string} key - 'cpu'
+     * @param {string} choice - 'off' or one of its styles
+     */
+    _setMetric(key, choice) {
+        const settings = this._settings;
+        settings.show = {...settings.show, [key]: choice !== 'off'};
+        if (choice !== 'off')
+            settings.style = {...settings.style, [key]: choice};
+        this._changed(`metric.${key}`);
+    }
+
+    _setOption(key, value) {
+        this._settings[key] = value;
+        this._changed(key);
+    }
+
+    // What the menu shows for a setting: 'off' or a style for a metric.
+    _choice(key) {
+        if (!key.startsWith('metric.'))
+            return this._settings[key];
+        const metric = key.slice(7);
+        return this._settings.show[metric] ? this._settings.style[metric] : 'off';
+    }
+
+    _changed(key) {
         this._ctx.store.set('settings', this._settings);
         if (key === 'interval')
             this._startTimer();
@@ -453,44 +652,30 @@ export default class VitalsExtension {
             this._fillBar(bar);
         this._sync();
         // The other place showing this setting follows.
-        this._settingItems.get(key)?.(value);
+        this._settingItems.get(key)?.(this._choice(key));
         this._control.notifyContextSettingsChanged();
-        if (['tempUnit', 'netUnits', 'colors'].includes(key))
+        if (['tempUnit', 'colors', 'netUnits'].includes(key))
             this._syncMenu();
-    }
-
-    _get(key) {
-        return key.startsWith('show.') ? this._settings.show[key.slice(5)] : this._settings[key];
+        // Clock and link speeds are read now (not at the next update).
+        if (key === 'metric.cpuFreq' || key === 'metric.network')
+            this._refresh();
     }
 
     // What can be shown in the top bar (on this machine).
-    _showKeys() {
-        return BLOCKS.filter(key => this._available(key));
+    _metrics() {
+        return METRICS.filter(m => this._available(m.key));
     }
 
+    // Right-click: what shows (its style is in the menu's Top Bar).
     _contextSettings() {
         return [
             {type: 'separator', label: 'Show in Top Bar'},
-            ...this._showKeys().map(key => ({
+            ...this._metrics().map(m => ({
                 type: 'toggle',
-                label: BLOCK_NAMES[key],
-                value: this._settings.show[key],
-                onChange: on => this._set(`show.${key}`, on),
+                label: m.name,
+                value: this._settings.show[m.key],
+                onChange: on => this._setMetric(m.key, on ? this._settings.style[m.key] : 'off'),
             })),
-            {
-                type: 'radio',
-                label: 'Style',
-                value: this._settings.style,
-                options: STYLES,
-                onChange: v => this._set('style', v),
-            },
-            {
-                type: 'radio',
-                label: 'CPU Usage',
-                value: this._settings.cpuMode,
-                options: CPU_MODES,
-                onChange: v => this._set('cpuMode', v),
-            },
         ];
     }
 
@@ -553,6 +738,8 @@ export default class VitalsExtension {
             menu.addSubMenu('Graphics', b => {
                 row(b, 'gpu.name', 'Device');
                 row(b, 'gpu.usage', 'Usage');
+                if (sensors.hasGpuFreq)
+                    row(b, 'gpu.freq', 'Frequency');
                 row(b, 'gpu.vram', 'Video Memory');
                 row(b, 'gpu.temp', 'Temperature');
                 row(b, 'gpu.power', 'Power');
@@ -564,6 +751,7 @@ export default class VitalsExtension {
             row(b, 'net.up', 'Upload');
             row(b, 'net.totalDown', 'Received');
             row(b, 'net.totalUp', 'Sent');
+            row(b, 'net.link', 'Link Speed');
             row(b, 'net.wifi', 'Wi-Fi Signal');
         }, {icon: 'network-transmit-receive-symbolic'});
 
@@ -657,40 +845,81 @@ export default class VitalsExtension {
         this._rows.set(key, value);
     }
 
+    // Every metric, Off or one of its styles, then what's common to them.
     _buildSettings(b) {
-        for (const key of this._showKeys()) {
-            const item = b.addToggle(`Show ${BLOCK_NAMES[key]}`, this._settings.show[key],
-                on => this._set(`show.${key}`, on));
-            this._settingItems.set(`show.${key}`, v => item.setToggleState(v));
+        const choices = (key, label, options) => {
+            const sync = this._choiceRow(b, label, options, this._choice(key), v =>
+                (key.startsWith('metric.') ? this._setMetric(key.slice(7), v) : this._setOption(key, v)));
+            this._settingItems.set(key, sync);
+        };
+        for (const m of this._metrics()) {
+            choices(`metric.${m.key}`, m.name, ['off', ...m.styles].map(value =>
+                ({value, label: CHOICE_LABELS[value]})));
         }
-        const toggle = (key, label) => {
-            const item = b.addToggle(label, this._get(key), on => this._set(key, on));
-            this._settingItems.set(key, v => item.setToggleState(v));
-        };
         b.addSeparator();
-        toggle('colors', 'Colors');
-        toggle('swapBar', 'Swap Next to Memory');
-        if (this._sensors.hasPressure)
-            toggle('pressureDot', 'Memory Pressure Dot');
-        const radio = (key, title, options) => {
-            b.addSeparator(title);
-            const group = b.addRadioGroup(options, this._get(key), v => this._set(key, v));
-            this._settingItems.set(key, v => group.setActive(v));
-        };
-        radio('style', 'Style', STYLES);
-        radio('cpuMode', 'CPU Usage', CPU_MODES);
-        radio('netUnits', 'Network Units', [
+        choices('tempUnit', 'Temperature', [
+            {value: 'c', label: '°C'},
+            {value: 'f', label: '°F'},
+        ]);
+        choices('netUnits', 'Network Units', [
             {value: 'bits', label: 'Bits (Kb/s)'},
             {value: 'bytes', label: 'Bytes (KB/s)'},
         ]);
-        radio('tempUnit', 'Temperature', [
-            {value: 'c', label: 'Celsius'},
-            {value: 'f', label: 'Fahrenheit'},
-        ]);
-        radio('interval', 'Update Every', INTERVALS.map(sec => ({
-            value: sec,
-            label: sec === 1 ? '1 Second' : `${sec} Seconds`,
-        })));
+        choices('interval', 'Update Every', INTERVALS.map(sec => ({value: sec, label: `${sec} s`})));
+        const toggle = (key, label) => {
+            const item = b.addToggle(label, this._settings[key], on => this._setOption(key, on));
+            this._settingItems.set(key, v => item.setToggleState(v));
+        };
+        toggle('colors', 'Colors');
+        toggle('precise', 'Usage With a Decimal');
+        toggle('swapBar', 'Swap Next to Memory');
+        if (this._sensors.hasPressure)
+            toggle('pressureDot', 'Memory Pressure Dot');
+    }
+
+    /**
+     * A row: a label, then buttons of which one is chosen.
+     *
+     * @param {object} b - the MenuBuilder
+     * @param {string} label
+     * @param {{value: *, label: string}[]} options
+     * @param {*} active
+     * @param {Function} onChange - (value)
+     * @returns {Function} (value) → shows it chosen
+     */
+    _choiceRow(b, label, options, active, onChange) {
+        // The label over the buttons, which share the menu's width.
+        const row = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+            style_class: 'vitals-choice-row',
+            x_expand: true,
+        });
+        row.add_child(new St.Label({text: label}));
+        const box = new St.BoxLayout({style_class: 'vitals-choices', x_expand: true});
+        row.add_child(box);
+        let current;
+        const buttons = options.map(({value, label: text}) => {
+            const button = new St.Button({
+                label: text,
+                style_class: 'button flat vitals-choice',
+                can_focus: true,
+                x_expand: true,
+            });
+            button.connect('clicked', () => {
+                if (value !== current)
+                    onChange(value);
+            });
+            box.add_child(button);
+            return {button, value};
+        });
+        const sync = value => {
+            current = value;
+            for (const {button, value: v} of buttons)
+                button.checked = v === value;
+        };
+        sync(active);
+        b.addWidget(row);
+        return sync;
     }
 
     _syncMenu() {
@@ -718,6 +947,7 @@ export default class VitalsExtension {
             'mem.pressure': pressureText(mem.pressure),
             'gpu.name': gpu ? `${gpu.name}${gpu.suspended ? ' (asleep)' : ''}` : '—',
             'gpu.usage': gpu ? Format.percent(gpu.busy) : '—',
+            'gpu.freq': gpu?.mhz !== null && gpu?.mhz !== undefined ? Format.mhz(gpu.mhz) : '—',
             'gpu.vram': gpu?.vramUsed !== null && gpu?.vramTotal
                 ? `${Format.bytes(gpu.vramUsed)} of ${Format.bytes(gpu.vramTotal)}` : '—',
             'gpu.temp': Format.temp(gpu?.temp, unit),
@@ -726,6 +956,7 @@ export default class VitalsExtension {
             'net.up': Format.rateLong(net.up, units),
             'net.totalDown': Format.bytes(net.totalDown),
             'net.totalUp': Format.bytes(net.totalUp),
+            'net.link': s.linkMbps ? Format.rateLong(s.linkMbps * 125e3, units) : '—',
             'net.wifi': s.wifi ? `${Format.percent(s.wifi.quality)} (${s.wifi.iface})` : '—',
             'disk.read': Format.rateLong(disk.read, 'bytes'),
             'disk.write': Format.rateLong(disk.write, 'bytes'),

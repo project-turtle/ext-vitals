@@ -71,6 +71,18 @@ export function mhz(v) {
     return v >= 1000 ? `${(v / 1000).toFixed(2)} GHz` : `${Math.round(v)} MHz`;
 }
 
+/** A clock speed for the top bar, in GHz without the unit: "3.7". */
+export function ghzShort(mhz) {
+    return mhz === null || mhz === undefined ? '—' : (mhz / 1000).toFixed(1);
+}
+
+/** A load average: "1.48", "12.3", "128". */
+export function load(v) {
+    if (v === null || v === undefined)
+        return '—';
+    return v < 10 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : String(Math.round(v));
+}
+
 export function duration(seconds) {
     if (seconds === null || seconds === undefined || !Number.isFinite(seconds))
         return '—';

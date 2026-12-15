@@ -5,7 +5,7 @@
 //  - GaugeBlock: an arc with a needle, "CPU" under its pivot;
 //  - ValueBlock: "CPU" over "7% 40°";
 //  - RateBlock: "↑66Kb" over "↓754Kb", the numbers lined up;
-//  - StackBlock: "PWR" over "12W", "CPU°C" over "40°";
+//  - StackBlock: "PWR" over "12W", "CPU°C" over "40°", "LOAD" over "1.58";
 //  - EmptyBlock: a + in a circle, when nothing is chosen.
 //
 // Every block takes a model callback that returns what to draw now; the
@@ -173,37 +173,38 @@ const SLIM = {width: 4, gap: 2};
 
 /**
  * A capsule meter: the label's letters stacked ("C" over "P" over "U"),
- * bars, then the dot. model() returns {label, bars: [{value, slim, width,
- * color}], gap, dot: rgb|null, colors: boolean}.
+ * bars, then the dot. model() returns {label, labelSize (relative, 0.5 by
+ * default), bars: [{value, slim, width, color}], gap, dot: rgb|null,
+ * colors: boolean}.
  */
 export const MeterBlock = GObject.registerClass(
 class MeterBlock extends VitalsBlock {
     shapeOf(data) {
-        return [data.label, !!data.dot, data.gap,
+        return [data.label, data.labelSize, !!data.dot, data.gap,
             data.bars.map(b => (b.slim ? b.width ?? SLIM.width : 'w'))];
     }
 
-    _letters(label) {
+    _letters(label, size = LETTER_SIZE) {
         return [...label].map((ch, i) => ({
-            key: `l${i}`,
+            key: `l${i}@${size}`,
             ch,
-            ink: this._extents(`l${i}`, LETTER_SIZE, true, ch)[0],
+            ink: this._extents(`l${i}@${size}`, size, true, ch)[0],
         }));
     }
 
-    _lettersWidth(label) {
-        return Math.max(0, ...this._letters(label).map(l => l.ink.width));
+    _lettersWidth(label, size) {
+        return Math.max(0, ...this._letters(label, size).map(l => l.ink.width));
     }
 
-    _drawLetters(cr, h, label, source) {
-        const letters = this._letters(label);
-        const width = this._lettersWidth(label);
+    _drawLetters(cr, h, label, size, source) {
+        const letters = this._letters(label, size);
+        const width = this._lettersWidth(label, size);
         const textH = letters.reduce((sum, l) => sum + l.ink.height, 0) +
             LETTER_GAP * Math.max(0, letters.length - 1);
         let y = (h - textH) / 2;
         source(null);
         for (const l of letters) {
-            const layout = this._text(l.key, LETTER_SIZE, true, l.ch);
+            const layout = this._text(l.key, size ?? LETTER_SIZE, true, l.ch);
             cr.moveTo((width - l.ink.width) / 2 - l.ink.x, y - l.ink.y);
             PangoCairo.show_layout(cr, layout);
             y += l.ink.height + LETTER_GAP;
@@ -221,12 +222,12 @@ class MeterBlock extends VitalsBlock {
     }
 
     measure(data) {
-        const bars = this._bars(data, this._lettersWidth(data.label) + 3);
+        const bars = this._bars(data, this._lettersWidth(data.label, data.labelSize) + 3);
         return (bars.at(-1)?.x + bars.at(-1)?.width || 0) + (data.dot ? GAP + DOT : 0);
     }
 
     draw(cr, w, h, data, source) {
-        const bars = this._bars(data, this._drawLetters(cr, h, data.label, source) + 3);
+        const bars = this._bars(data, this._drawLetters(cr, h, data.label, data.labelSize, source) + 3);
         const capH = Math.min(h - 6, CAPSULE.maxHeight);
         const top = Math.round((h - capH) / 2);
         for (const bar of bars) {
@@ -275,24 +276,28 @@ const GAUGE = {radius: 11, line: 3, below: 0.3, hub: 2.4, dotHub: 3.2, labelGap:
 /**
  * A needle gauge: an arc filled up to the value with a needle pointing at
  * it, and the label right under the needle's pivot. A dot (memory
- * pressure) is the pivot. model() returns {label, value, dot, colors}.
+ * pressure) is the pivot. model() returns {label, labelSize (relative,
+ * 0.5 by default), value, dot, colors, color: a fixed fill (else by
+ * level)}.
  */
 export const GaugeBlock = GObject.registerClass(
 class GaugeBlock extends VitalsBlock {
     shapeOf(data) {
-        return [data.label];
+        return [data.label, data.labelSize];
     }
 
     measure(data) {
         // (The arc's round ends stick out by half its line each side.)
-        const label = this._extents('c', LETTER_SIZE, true, data.label)[0].width;
+        const size = data.labelSize ?? LETTER_SIZE;
+        const label = this._extents(`c${size}`, size, true, data.label)[0].width;
         return Math.max(2 * GAUGE.radius + 2 * GAUGE.line, label + 2);
     }
 
     draw(cr, w, h, data, source) {
         const {radius: r, line, below, labelGap} = GAUGE;
         const value = clamp(data.value);
-        const label = this._text('c', LETTER_SIZE, true, data.label);
+        const size = data.labelSize ?? LETTER_SIZE;
+        const label = this._text(`c${size}`, size, true, data.label);
         const [ink] = label.get_pixel_extents();
         const hub = data.dot ? GAUGE.dotHub : GAUGE.hub;
         // From the arc's top to the label's bottom, centered.
@@ -310,7 +315,7 @@ class GaugeBlock extends VitalsBlock {
         cr.stroke();
         const angle = start + sweep * value;
         if (value > 0.005) {
-            source(data.colors ? levelColor(value) : null);
+            source(data.colors ? data.color ?? levelColor(value) : null);
             cr.arc(cx, cy, r, start, angle);
             cr.stroke();
         }
@@ -442,7 +447,8 @@ class RateBlock extends VitalsBlock {
 // --- "PWR" over "12W" ---
 
 /**
- * model() returns {caption, value, template: the widest value}.
+ * model() returns {caption, value, template: the widest value, color: of
+ * the value (null: the foreground)}.
  */
 export const StackBlock = GObject.registerClass(
 class StackBlock extends VitalsBlock {
@@ -465,7 +471,7 @@ class StackBlock extends VitalsBlock {
         const value = this._text('v', VALUE_SIZE, true, data.value);
         source(null, 0.85);
         this._show(cr, caption, (w - caption.get_pixel_extents()[0].width) / 2, top, captionDigit);
-        source(null);
+        source(data.color ?? null);
         this._show(cr, value, (w - value.get_pixel_extents()[0].width) / 2,
             top + captionDigit.height + CAPTION_GAP, digit);
     }

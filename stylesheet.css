@@ -29,3 +29,23 @@
   font-feature-settings: "tnum";
   font-weight: bold;
 }
+
+/* Top Bar settings: per reading, its name over a row of choices (Off,
+   Bar, Value, Gauge) sharing the menu's width. */
+.vitals-choice-row {
+  spacing: 4px;
+}
+
+.vitals-choices {
+  spacing: 2px;
+}
+
+.vitals-choice.button {
+  padding: 4px 0;
+  font-weight: normal;
+}
+
+.vitals-choices .vitals-choice.button:checked {
+  background-color: -st-accent-color;
+  color: -st-accent-fg-color;
+}
