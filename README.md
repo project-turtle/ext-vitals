@@ -53,7 +53,7 @@ speed is off, they share one caption, like "CPU" over "7% 40°".
 How full a bar or gauge is:
 
 - Usage: the percentage.
-- Temperature: up to 100 °C.
+- Temperature: from 30 °C to 100 °C.
 - Clock speed: up to the fastest the processor or graphics card goes.
 - Load: up to one task per core, so 16 on a 16-core processor fills it.
 - Network and disk speed: like a speed test's dial. The first part goes up to 1 Mbit/s
@@ -63,8 +63,16 @@ How full a bar or gauge is:
   for NVMe and the SATA link for other drives, else 600 MB/s. On a gigabit link,
   10 Mbit/s fills it under halfway and 100 Mbit/s about 70%.
 
-Fills are light blue, turn yellow at 60% and red at 85%. Clock speeds and network and
-disk speeds stay blue, since fast isn't a problem. Usage and load numbers stay white until they reach yellow or
+Fills are light blue and turn yellow, then red, as they get high:
+
+| Meter | Yellow | Red |
+| --- | --- | --- |
+| CPU and GPU usage | 60% | 85% |
+| Memory and swap | 75% | 90% |
+| Load | 70% of one task per core | one task per core |
+| Temperature | 65 °C | 85 °C |
+
+Clock speeds and network and disk speeds stay blue, since fast isn't a problem. Usage and load numbers stay white until they reach yellow or
 red. Turn off **Colors** to make everything white.
 
 Memory shows swap next to it, as a thin bar in the Bar style or its own SWAP gauge in

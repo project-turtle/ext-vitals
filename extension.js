@@ -19,6 +19,7 @@ import {
     CoreGraph,
     EmptyBlock,
     GaugeBlock,
+    Levels,
     MeterBlock,
     RateBlock,
     StackBlock,
@@ -73,8 +74,12 @@ const DEFAULTS = {
 
 const INTERVALS = [1, 2, 5];
 
-// Temperatures fill a bar or gauge up to 100 °C.
+// Temperatures fill a bar or gauge from 30 °C (empty) to 100 °C (full),
+// turning yellow at 65 °C and red at 85 °C.
+const TEMP_EMPTY = 30;
 const TEMP_FULL = 100;
+const tempFraction = celsius => Math.max(0, (celsius - TEMP_EMPTY) / (TEMP_FULL - TEMP_EMPTY));
+const TEMP_LEVELS = {yellow: tempFraction(65), red: tempFraction(85)};
 
 // Rates fill a bar or gauge up to the link's speed (the fastest disk's
 // interface), else these, in bytes/s: 1 Gbit/s, 600 MB/s (SATA).
@@ -338,14 +343,16 @@ export default class VitalsExtension {
      * @param {Function} [params.temp] - () → °C or null, shown after the
      *   value (value style only)
      * @param {Function} [params.dot] - () → a color or null
+     * @param {object} [params.levels] - where it turns yellow and red
      * @returns {Clutter.Actor}
      */
-    _usageBlock(key, {label, fraction, bars, temp, dot}) {
+    _usageBlock(key, {label, fraction, bars, temp, dot, levels = Levels.usage}) {
         const settings = this._settings;
         const common = () => ({
             label,
             dot: dot?.() ?? null,
             colors: settings.colors,
+            levels,
         });
         switch (settings.style[key]) {
         case 'value': {
@@ -356,7 +363,7 @@ export default class VitalsExtension {
                 caption: label,
                 value: text(fraction() * 100),
                 template: text(100).replace(/\d/g, '8'),
-                color: settings.colors ? alertColor(fraction()) : null,
+                color: settings.colors ? alertColor(fraction(), levels) : null,
             }));
         }
         case 'gauge':
@@ -381,12 +388,12 @@ export default class VitalsExtension {
      * @param {Function} params.text - () → the value ('40°')
      * @param {Function} params.template - () → the widest value
      * @param {Function} params.fraction - () → 0..1, how full
-     * @param {boolean} [params.levels] - fills turn yellow and red when
-     *   high (not for clock speeds: fast isn't bad)
+     * @param {object} [params.levels] - where fills turn yellow and red;
+     *   none stays blue (clock speeds: fast isn't bad)
      * @param {boolean} [params.colorText] - so does the value
      * @returns {Clutter.Actor}
      */
-    _readingBlock(key, {letters, caption, text, template, fraction, levels = true, colorText = false}) {
+    _readingBlock(key, {letters, caption, text, template, fraction, levels = null, colorText = false}) {
         const settings = this._settings;
         const fill = levels ? null : Colors.blue;
         switch (settings.style[key]) {
@@ -396,6 +403,7 @@ export default class VitalsExtension {
                 bars: [{value: fraction(), color: fill}],
                 dot: null,
                 colors: settings.colors,
+                levels,
             }));
         case 'gauge':
             return new GaugeBlock(() => ({
@@ -404,13 +412,14 @@ export default class VitalsExtension {
                 color: fill,
                 dot: null,
                 colors: settings.colors,
+                levels,
             }));
         default:
             return new StackBlock(() => ({
                 caption: caption(),
                 value: text(),
                 template: template(),
-                color: settings.colors && colorText ? alertColor(fraction()) : null,
+                color: settings.colors && colorText ? alertColor(fraction(), levels) : null,
             }));
         }
     }
@@ -432,12 +441,11 @@ export default class VitalsExtension {
             text: () => Format.ghzShort(mhz()),
             template: () => '8.8',
             fraction: () => (maxMhz() ? (mhz() ?? 0) / maxMhz() : 0),
-            levels: false,
         });
     }
 
     // "CPU°C" ("°C" after its usage or clock speed) over "40°", or how
-    // close to 100 °C.
+    // far it is from 30 °C to 100 °C.
     _tempBlock(key, label, celsius) {
         const unit = () => (this._settings.tempUnit === 'f' ? 'F' : 'C');
         return this._readingBlock(key, {
@@ -445,7 +453,8 @@ export default class VitalsExtension {
             caption: () => `${label ?? ''}°${unit()}`,
             text: () => this._tempText(celsius()),
             template: () => this._tempTemplate(),
-            fraction: () => (celsius() ?? 0) / TEMP_FULL,
+            fraction: () => tempFraction(celsius() ?? TEMP_EMPTY),
+            levels: TEMP_LEVELS,
         });
     }
 
@@ -508,6 +517,7 @@ export default class VitalsExtension {
                 text: () => Format.load(load()),
                 template: () => Format.load(load()).replace(/\d/g, '8'),
                 fraction: () => (load() ?? 0) / Math.max(1, this._sensors.cpuCount),
+                levels: Levels.load,
                 colorText: true,
             });
         }
@@ -525,6 +535,7 @@ export default class VitalsExtension {
                 },
                 dot: () => (settings.pressureDot && this._sensors.hasPressure
                     ? pressureColor(mem()?.pressure) ?? Colors.green : null),
+                levels: Levels.memory,
             });
         }
         case 'network': {
@@ -596,6 +607,7 @@ export default class VitalsExtension {
                 value: mem?.swapTotal ? mem.swapUsed / mem.swapTotal : 0,
                 dot: null,
                 colors: this._settings.colors,
+                levels: Levels.memory,
             };
         });
     }

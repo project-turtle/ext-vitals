@@ -27,27 +27,38 @@ export const Colors = {
     green: [0.34, 0.89, 0.54], // #57e389
 };
 
-// Levels that are worth noticing.
-const LEVELS = [[0.85, Colors.red], [0.6, Colors.yellow]];
+// Where a fill turns yellow and red, as fractions of full.
+export const Levels = {
+    // CPU and GPU usage.
+    usage: {yellow: 0.6, red: 0.85},
+    // Memory and swap in use (not counting cache): a desktop with a
+    // browser open often sits past half.
+    memory: {yellow: 0.75, red: 0.9},
+    // Load per core: red once there are as many tasks as cores.
+    load: {yellow: 0.7, red: 1},
+};
 
 /**
  * @param {number} fraction - 0..1
+ * @param {{yellow: number, red: number}} [levels] - where it turns yellow
+ *   and red
  * @returns {number[]|null} the color of a high level, null below that
  */
-export function alertColor(fraction) {
-    for (const [min, color] of LEVELS) {
-        if (fraction >= min)
-            return color;
-    }
+export function alertColor(fraction, levels = Levels.usage) {
+    if (fraction >= levels.red)
+        return Colors.red;
+    if (fraction >= levels.yellow)
+        return Colors.yellow;
     return null;
 }
 
 /**
  * @param {number} fraction - 0..1
+ * @param {{yellow: number, red: number}} [levels]
  * @returns {number[]} the fill color for a level
  */
-export function levelColor(fraction) {
-    return alertColor(fraction) ?? Colors.blue;
+export function levelColor(fraction, levels) {
+    return alertColor(fraction, levels) ?? Colors.blue;
 }
 
 function font(actor, factor, bold) {
@@ -175,7 +186,8 @@ const SLIM = {width: 4, gap: 2};
  * A capsule meter: the label's letters stacked ("C" over "P" over "U"),
  * bars, then the dot. model() returns {label, labelSize (relative, 0.5 by
  * default), bars: [{value, slim, width, color}], gap, dot: rgb|null,
- * colors: boolean}.
+ * colors: boolean, levels: where fills turn yellow and red (usage's by
+ * default)}.
  */
 export const MeterBlock = GObject.registerClass(
 class MeterBlock extends VitalsBlock {
@@ -232,7 +244,7 @@ class MeterBlock extends VitalsBlock {
         const top = Math.round((h - capH) / 2);
         for (const bar of bars) {
             const value = clamp(bar.value);
-            const color = data.colors ? bar.color ?? levelColor(value) : null;
+            const color = data.colors ? bar.color ?? levelColor(value, data.levels) : null;
             if (bar.slim) {
                 // A track with a pill filling it from the bottom.
                 source(null, 0.3);
@@ -278,7 +290,8 @@ const GAUGE = {radius: 11, line: 3, below: 0.3, hub: 2.4, dotHub: 3.2, labelGap:
  * it, and the label right under the needle's pivot. A dot (memory
  * pressure) is the pivot. model() returns {label, labelSize (relative,
  * 0.5 by default), value, dot, colors, color: a fixed fill (else by
- * level)}.
+ * level), levels: where the fill turns yellow and red (usage's by
+ * default)}.
  */
 export const GaugeBlock = GObject.registerClass(
 class GaugeBlock extends VitalsBlock {
@@ -315,7 +328,7 @@ class GaugeBlock extends VitalsBlock {
         cr.stroke();
         const angle = start + sweep * value;
         if (value > 0.005) {
-            source(data.colors ? data.color ?? levelColor(value) : null);
+            source(data.colors ? data.color ?? levelColor(value, data.levels) : null);
             cr.arc(cx, cy, r, start, angle);
             cr.stroke();
         }
