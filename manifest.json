@@ -6,8 +6,8 @@
   "description": "CPU, GPU, memory, network, power and sensor readings in the top bar.",
   "author": "Turtle Shell",
   "license": "GPL-2.0-or-later",
-  "homepage": "https://github.com/project-turtle/turtle-vitals",
-  "repository": "project-turtle/turtle-vitals",
+  "homepage": "https://github.com/project-turtle/ext-vitals",
+  "repository": "project-turtle/ext-vitals",
   "entry": "extension.js",
   "icon": "icons/vitals-symbolic.svg",
   "categories": [

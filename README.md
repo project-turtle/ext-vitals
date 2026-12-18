@@ -10,10 +10,10 @@ battery health, fan speeds and disk space.
 ## Install
 
 In Turtle Shell, open Settings → Extensions, click **+**, choose **GitHub Repository…**
-and enter `project-turtle/turtle-vitals`. You can also run this in a terminal:
+and enter `project-turtle/ext-vitals`. You can also run this in a terminal:
 
 ```sh
-turtle-ext install github:project-turtle/turtle-vitals
+turtle-ext install github:project-turtle/ext-vitals
 ```
 
 Turtle Shell checks for a new release once a day and installs it for you.
@@ -155,7 +155,7 @@ turtle-ext logs org.turtleos.vitals --follow
 | `format.js` | Formats numbers like `754Kb`, `12W` and `52 °C` |
 
 The shell draws the top bar shadow under the meters, so the extension draws none.
-[Pomodoro Timer](https://github.com/project-turtle/turtle-pomodoro) has a step-by-step
+[Pomodoro Timer](https://github.com/project-turtle/ext-pomodoro) has a step-by-step
 guide to writing Turtle Shell extensions.
 
 ## Release
