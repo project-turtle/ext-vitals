@@ -3,7 +3,8 @@
 // in its menu (like the Vitals GNOME extension).
 //
 // The top bar part is one custom indicator (createIndicatorActor) made of
-// Cairo-drawn blocks (meters.js); the numbers come from /proc and /sys
+// the shell's shared meters (ctx.meters, extension API 1.1); the numbers
+// come from /proc and /sys
 // (sensors.js), read asynchronously every couple of seconds. What only the
 // menu shows is read while the menu is open.
 //
@@ -14,18 +15,6 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import * as Format from './format.js';
-import {
-    Colors,
-    CoreGraph,
-    EmptyBlock,
-    GaugeBlock,
-    Levels,
-    MeterBlock,
-    RateBlock,
-    StackBlock,
-    ValueBlock,
-    alertColor
-} from './meters.js';
 import {Sensors} from './sensors.js';
 
 // What the top bar can show, in order, and the styles each comes in (the
@@ -79,7 +68,7 @@ const INTERVALS = [1, 2, 5];
 const TEMP_EMPTY = 30;
 const TEMP_FULL = 100;
 const tempFraction = celsius => Math.max(0, (celsius - TEMP_EMPTY) / (TEMP_FULL - TEMP_EMPTY));
-const TEMP_LEVELS = {yellow: tempFraction(65), red: tempFraction(85)};
+const TEMP_LEVELS = {warning: tempFraction(65), critical: tempFraction(85)};
 
 // Rates fill a bar or gauge up to the link's speed (the fastest disk's
 // interface), else these, in bytes/s: 1 Gbit/s, 600 MB/s (SATA).
@@ -143,10 +132,10 @@ function pressureColor(pressure) {
     if (!pressure)
         return null;
     if (pressure.some < 5)
-        return Colors.green;
+        return 'green';
     if (pressure.some < 20 && pressure.full < 5)
-        return Colors.yellow;
-    return Colors.red;
+        return 'yellow';
+    return 'red';
 }
 
 function pressureText(pressure) {
@@ -271,10 +260,7 @@ export default class VitalsExtension {
     }
 
     _createBar() {
-        const bar = new St.BoxLayout({
-            style_class: 'vitals-bar',
-            y_align: Clutter.ActorAlign.FILL,
-        });
+        const bar = this._ctx.meters.createRow();
         this._fillBar(bar);
         this._bars.add(bar);
         bar.connect('destroy', () => this._bars.delete(bar));
@@ -307,24 +293,23 @@ export default class VitalsExtension {
         }
         // Nothing chosen: a sign, so the control can still be found.
         if (bar.get_n_children() === 0)
-            bar.add_child(new EmptyBlock());
+            bar.add_child(this._meter('empty', () => ({})));
+    }
+
+    // A shared meter (ctx.meters) in a style, its data from model().
+    _meter(style, model) {
+        return this._ctx.meters.create({style, model});
     }
 
     // Two blocks that belong together, closer than the rest.
     _pair(...blocks) {
-        const pair = new St.BoxLayout({
-            style_class: 'vitals-pair',
-            y_expand: true,
-            y_align: Clutter.ActorAlign.FILL,
-        });
-        blocks.forEach(block => pair.add_child(block));
-        return pair;
+        return this._ctx.meters.createRow(blocks, {tight: true});
     }
 
     // Every block of a bar (some sit in pairs).
     _blocks(bar) {
         return bar.get_children().flatMap(child =>
-            child.has_style_class_name('vitals-pair') ? child.get_children() : [child]);
+            child.has_style_class_name('turtle-meter-group') ? child.get_children() : [child]);
     }
 
     _hasSwap() {
@@ -346,7 +331,7 @@ export default class VitalsExtension {
      * @param {object} [params.levels] - where it turns yellow and red
      * @returns {Clutter.Actor}
      */
-    _usageBlock(key, {label, fraction, bars, temp, dot, levels = Levels.usage}) {
+    _usageBlock(key, {label, fraction, bars, temp, dot, levels = 'usage'}) {
         const settings = this._settings;
         const common = () => ({
             label,
@@ -357,19 +342,23 @@ export default class VitalsExtension {
         switch (settings.style[key]) {
         case 'value': {
             const text = p => `${p.toFixed(settings.precise ? 1 : 0)}%`;
-            return new ValueBlock(() => ({
-                ...common(),
-                ...(temp ? {temp: this._tempText(temp()), tempTemplate: this._tempTemplate()} : {}),
-                caption: label,
-                value: text(fraction() * 100),
+            // White until it's high: then yellow or red.
+            const usage = () => ({
+                text: text(fraction() * 100),
                 template: text(100).replace(/\d/g, '8'),
-                color: settings.colors ? alertColor(fraction(), levels) : null,
+                color: settings.colors ? this._ctx.meters.alertColor(fraction(), levels) : null,
+            });
+            return this._meter('value', () => ({
+                ...common(),
+                text: temp
+                    ? [usage(), {text: this._tempText(temp()), template: this._tempTemplate()}]
+                    : [usage()],
             }));
         }
         case 'gauge':
-            return new GaugeBlock(() => ({...common(), value: fraction()}));
+            return this._meter('gauge', () => ({...common(), value: fraction()}));
         default:
-            return new MeterBlock(() => ({
+            return this._meter('bar', () => ({
                 ...common(),
                 ...(bars?.() ?? {bars: [{value: fraction()}]}),
             }));
@@ -395,10 +384,10 @@ export default class VitalsExtension {
      */
     _readingBlock(key, {letters, caption, text, template, fraction, levels = null, colorText = false}) {
         const settings = this._settings;
-        const fill = levels ? null : Colors.blue;
+        const fill = levels ? null : 'blue';
         switch (settings.style[key]) {
         case 'bar':
-            return new MeterBlock(() => ({
+            return this._meter('bar', () => ({
                 label: letters(),
                 bars: [{value: fraction(), color: fill}],
                 dot: null,
@@ -406,7 +395,7 @@ export default class VitalsExtension {
                 levels,
             }));
         case 'gauge':
-            return new GaugeBlock(() => ({
+            return this._meter('gauge', () => ({
                 label: caption(),
                 value: fraction(),
                 color: fill,
@@ -415,11 +404,12 @@ export default class VitalsExtension {
                 levels,
             }));
         default:
-            return new StackBlock(() => ({
-                caption: caption(),
-                value: text(),
+            return this._meter('value', () => ({
+                label: caption(),
+                text: text(),
                 template: template(),
-                color: settings.colors && colorText ? alertColor(fraction(), levels) : null,
+                align: 'center',
+                textColor: settings.colors && colorText ? this._ctx.meters.alertColor(fraction(), levels) : null,
             }));
         }
     }
@@ -517,7 +507,7 @@ export default class VitalsExtension {
                 text: () => Format.load(load()),
                 template: () => Format.load(load()).replace(/\d/g, '8'),
                 fraction: () => (load() ?? 0) / Math.max(1, this._sensors.cpuCount),
-                levels: Levels.load,
+                levels: 'load',
                 colorText: true,
             });
         }
@@ -534,8 +524,8 @@ export default class VitalsExtension {
                     return {bars};
                 },
                 dot: () => (settings.pressureDot && this._sensors.hasPressure
-                    ? pressureColor(mem()?.pressure) ?? Colors.green : null),
-                levels: Levels.memory,
+                    ? pressureColor(mem()?.pressure) ?? 'green' : null),
+                levels: 'memory',
             });
         }
         case 'network': {
@@ -554,9 +544,9 @@ export default class VitalsExtension {
             ], {units: () => 'bytes', low: 1e6, full: () => this._sensors.diskMaxRate ?? DISK_FULL, prefixGap: 3});
         }
         case 'power':
-            return new StackBlock(() => this._powerModel());
+            return this._meter('value', () => this._powerModel());
         }
-        return new EmptyBlock();
+        return this._meter('empty', () => ({}));
     }
 
     /**
@@ -580,18 +570,17 @@ export default class VitalsExtension {
             // Fast isn't bad: blue, not yellow or red.
             const model = line => ({
                 label: line.prefix,
-                // As big as the value style's (RateBlock's) prefixes.
+                // As big as the lines style's prefixes.
                 labelSize: RATE_LABEL_SIZE,
                 dot: null,
                 colors: settings.colors,
                 ...(style === 'bar'
-                    ? {bars: [{value: rateFraction(line.rate(), low, full()), color: Colors.blue}]}
-                    : {value: rateFraction(line.rate(), low, full()), color: Colors.blue}),
+                    ? {bars: [{value: rateFraction(line.rate(), low, full()), color: 'blue'}]}
+                    : {value: rateFraction(line.rate(), low, full()), color: 'blue'}),
             });
-            const Block = style === 'bar' ? MeterBlock : GaugeBlock;
-            return this._pair(...lines.map(line => new Block(() => model(line))));
+            return this._pair(...lines.map(line => this._meter(style, () => model(line))));
         }
-        return new RateBlock(() => ({
+        return this._meter('lines', () => ({
             lines: lines.map(line => ({prefix: line.prefix, text: Format.rateShort(line.rate(), units())})),
             template: units() === 'bits' ? '888Mb' : '888MB',
             prefixGap,
@@ -600,14 +589,14 @@ export default class VitalsExtension {
 
     // The swap gauge (gauge style; the bars style has a slim bar instead).
     _swapBlock() {
-        return new GaugeBlock(() => {
+        return this._meter('gauge', () => {
             const mem = this._snapshot?.mem;
             return {
                 label: 'SWAP',
                 value: mem?.swapTotal ? mem.swapUsed / mem.swapTotal : 0,
                 dot: null,
                 colors: this._settings.colors,
-                levels: Levels.memory,
+                levels: 'memory',
             };
         });
     }
@@ -617,8 +606,12 @@ export default class VitalsExtension {
     _powerModel() {
         const power = this._snapshot?.power;
         const battery = power?.battery;
-        const model = (value, caption = 'PWR') =>
-            ({caption, value: value === null ? '—' : Format.wattsShort(value), template: '88.8W'});
+        const model = (value, caption = 'PWR') => ({
+            label: caption,
+            text: value === null ? '—' : Format.wattsShort(value),
+            template: '88.8W',
+            align: 'center',
+        });
         if (battery && battery.watts > 0.05)
             return model(battery.watts, battery.charging ? 'CHG' : 'PWR');
         const parts = [power?.cpuWatts, power?.gpuWatts].filter(w => w !== null && w !== undefined);
@@ -705,8 +698,10 @@ export default class VitalsExtension {
             x_expand: true,
         });
         this._summaryLabel = new St.Label({style_class: 'vitals-summary-label'});
-        this._coreGraph = new CoreGraph(() => this._snapshot?.cpu.cores ?? [],
-            () => this._settings.colors);
+        this._coreGraph = this._ctx.meters.createGraph({
+            levels: 'usage',
+            model: () => ({values: this._snapshot?.cpu.cores ?? [], colors: this._settings.colors}),
+        });
         summary.add_child(this._summaryLabel);
         summary.add_child(this._coreGraph);
         menu.addWidget(summary);
@@ -1006,6 +1001,6 @@ export default class VitalsExtension {
         if (cpu.temp !== null)
             parts.push(Format.temp(cpu.temp, unit));
         this._summaryLabel.text = parts.join('  ·  ');
-        this._coreGraph.queue_repaint();
+        this._coreGraph.update();
     }
 }

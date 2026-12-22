@@ -1,13 +1,5 @@
-/* System Vitals: the top bar blocks and the menu rows. */
-
-.vitals-bar {
-  spacing: 12px;
-}
-
-/* A meter and its temperature, RAM and its swap gauge. */
-.vitals-pair {
-  spacing: 5px;
-}
+/* System Vitals: the menu rows (the top bar meters are the shell's:
+   ctx.meters). */
 
 .vitals-summary {
   spacing: 6px;
@@ -15,10 +7,6 @@
 
 .vitals-summary-label {
   font-weight: bold;
-}
-
-.vitals-core-graph {
-  height: 32px;
 }
 
 .vitals-row {
