@@ -18,6 +18,9 @@ turtle-ext install github:project-turtle/ext-vitals
 
 Turtle Shell checks for a new release once a day and installs it for you.
 
+Version 1.4 and later need a Turtle Shell with extension API 1.1. An older Turtle Shell
+keeps version 1.3.1.
+
 ## The top bar
 
 The first time it runs, System Vitals adds itself to the right side of the top bar.
@@ -149,9 +152,8 @@ turtle-ext logs org.turtleos.vitals --follow
 
 | File | What it does |
 |---|---|
-| `extension.js` | The top bar control, its menu and its right-click settings |
+| `extension.js` | The top bar control, its menu and its right-click settings. Its meters are the shell's shared ones (`ctx.meters`, extension API 1.1) |
 | `sensors.js` | Finds the sensors once, then reads them every update |
-| `meters.js` | Draws the top bar meters with Cairo |
 | `format.js` | Formats numbers like `754Kb`, `12W` and `52 °C` |
 
 The shell draws the top bar shadow under the meters, so the extension draws none.
